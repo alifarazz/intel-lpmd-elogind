@@ -7,6 +7,7 @@ confdir         ?= $(prefix)/etc/intel_lpmd
 rundir          ?= $(prefix)/var/run/intel_lpmd
 systemd_unitdir ?= /usr/lib/systemd/system
 dbus_sysdir     ?= /etc/dbus-1/system.d
+polkit_actiondir ?= $(or $(shell pkg-config --variable=policydir polkit-gobject-1 2>/dev/null),/usr/share/polkit-1/actions)
 mandir          ?= $(prefix)/share/man
 
 ifeq ($(srctree),)
@@ -57,6 +58,13 @@ else
   $(error No libsystemd pkg-config found, please install libsystemd-dev/systemd-devel)
 endif
 
+ifeq ($(shell pkg-config --exists polkit-gobject-1 && echo yes),yes)
+  POLKIT_CFLAGS := $(shell pkg-config --cflags polkit-gobject-1)
+  POLKIT_LIBS   := $(shell pkg-config --libs   polkit-gobject-1)
+else
+  $(error No polkit-gobject-1 pkg-config found, please install libpolkit-gobject-1-dev/polkit-devel)
+endif
+
 override CFLAGS += -O2 -Wall -g -DGDBUS=1 \
 	-DGLIB_SUPPORT \
 	-DGETTEXT_PACKAGE=\"intel_lpmd\" \
@@ -65,10 +73,11 @@ override CFLAGS += -O2 -Wall -g -DGDBUS=1 \
 	-DTDRUNDIR=\"$(rundir)\" \
 	-DTDLOCALEDIR=\"$(prefix)/share/locale\" \
 	-I. -Isrc/include -Isrc/wlt_proxy/include \
-	$(GLIB_CFLAGS) $(XML2_CFLAGS) $(UPOWER_CFLAGS) $(NL3_CFLAGS) $(SYSTEMD_CFLAGS)
+	$(GLIB_CFLAGS) $(XML2_CFLAGS) $(UPOWER_CFLAGS) $(NL3_CFLAGS) $(SYSTEMD_CFLAGS) \
+	$(POLKIT_CFLAGS)
 
 override LDFLAGS += \
-	$(GLIB_LIBS) $(XML2_LIBS) $(UPOWER_LIBS) $(NL3_LIBS) $(SYSTEMD_LIBS) -lm
+	$(GLIB_LIBS) $(XML2_LIBS) $(UPOWER_LIBS) $(NL3_LIBS) $(SYSTEMD_LIBS) $(POLKIT_LIBS) -lm
 
 # Source files
 LPMD_SRCS = \
@@ -156,6 +165,8 @@ install: $(ALL_PROGRAMS)
 		$(DESTDIR)$(systemd_unitdir)/intel_lpmd.service
 	install -d -m 755 $(DESTDIR)$(dbus_sysdir)
 	install -m 644 data/org.freedesktop.intel_lpmd.conf $(DESTDIR)$(dbus_sysdir)
+	install -d -m 755 $(DESTDIR)$(polkit_actiondir)
+	install -m 644 data/org.freedesktop.intel_lpmd.policy $(DESTDIR)$(polkit_actiondir)
 	install -d -m 755 $(DESTDIR)$(mandir)/man5
 	install -m 644 man/intel_lpmd_config.xml.5 $(DESTDIR)$(mandir)/man5/
 	install -d -m 755 $(DESTDIR)$(mandir)/man8
@@ -168,6 +179,7 @@ uninstall:
 	rm -rf $(DESTDIR)$(confdir)
 	rm -f $(DESTDIR)$(systemd_unitdir)/intel_lpmd.service
 	rm -f $(DESTDIR)$(dbus_sysdir)/org.freedesktop.intel_lpmd.conf
+	rm -f $(DESTDIR)$(polkit_actiondir)/org.freedesktop.intel_lpmd.policy
 	rm -f $(DESTDIR)$(mandir)/man5/intel_lpmd_config.xml.5
 	rm -f $(DESTDIR)$(mandir)/man8/intel_lpmd.8
 	rm -f $(DESTDIR)$(mandir)/man8/intel_lpmd_control.8

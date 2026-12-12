@@ -26,6 +26,9 @@ edit = sed \
 dbusservicedir = $(DBUS_SYS_DIR)
 dbusservice_DATA = org.freedesktop.intel_lpmd.conf
 
+polkitactiondir = $(POLKIT_ACTION_DIR)
+polkitaction_DATA = org.freedesktop.intel_lpmd.policy
+
 lpmd_configdir = $(lpmd_confdir)
 lpmd_config_DATA = \
 	  intel_lpmd_config.xml \
@@ -41,6 +44,7 @@ lpmd_config_DATA = \
 EXTRA_DIST = \
 	intel_lpmd.service.in \
 	org.freedesktop.intel_lpmd.service.in \
-	$(dbusservice_DATA)
+	$(dbusservice_DATA) \
+	$(polkitaction_DATA)
 
 CLEANFILES = intel_lpmd.service org.freedesktop.intel_lpmd.service

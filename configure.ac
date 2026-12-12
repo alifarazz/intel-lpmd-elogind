@@ -73,6 +73,17 @@ PKG_CHECK_MODULES([SYSTEMD], [libsystemd], [],
 
 PKG_CHECK_MODULES([UPOWER], [upower-glib])
 
+PKG_CHECK_MODULES([POLKIT], [polkit-gobject-1 >= 0.105])
+
+AC_ARG_WITH([polkit-action-dir], [AS_HELP_STRING([--with-polkit-action-dir=DIR], [where polkit action files are installed])])
+AS_IF([test -n "$with_polkit_action_dir"], [
+    POLKIT_ACTION_DIR="$with_polkit_action_dir"
+], [
+    POLKIT_ACTION_DIR=$($PKG_CONFIG --variable=policydir polkit-gobject-1)
+    AS_IF([test -z "$POLKIT_ACTION_DIR"], [POLKIT_ACTION_DIR="/usr/share/polkit-1/actions"])
+])
+AC_SUBST([POLKIT_ACTION_DIR])
+
 AC_PATH_PROG([GDBUS_CODEGEN],[gdbus-codegen])
 
 AC_PROG_CC

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Intel Low Power Mode Daemon</vendor>
+  <vendor_url>https://github.com/intel/intel-lpmd</vendor_url>
+
+  <!-- Used by intel_lpmd_focus_helper (LPM_SET_FOCUS_PID and
+       LPM_FOCUS_HELPER_READY). Only the user of the active, local
+       session may report the focused window. -->
+  <action id="org.freedesktop.intel_lpmd.set-focus">
+    <description>Report the focused application to intel_lpmd</description>
+    <message>Authentication is required to report the focused application to intel_lpmd</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

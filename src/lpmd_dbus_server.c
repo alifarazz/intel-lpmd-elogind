@@ -5,6 +5,7 @@
 #include <glib.h>
 #include <glib/gprintf.h>
 #include <glib-object.h>
+#include <polkit/polkit.h>
 
 #include "lpmd.h"
 
@@ -58,8 +59,6 @@ lpmd_dbus_requires_root(const gchar *method_name)
 		"LPM_AUTO",
 		"LPM_PROCESS_PRECONFIG",
 		"LPM_UNBIND_ALL",
-		"LPM_SET_FOCUS_PID",
-		"LPM_FOCUS_HELPER_READY",
 		NULL,
 	};
 	int i;
@@ -237,6 +236,171 @@ focus_helper_untrack(void)
 	g_clear_pointer(&g_focus_helper_owner, g_free);
 }
 
+/*
+ * Focus-helper methods (LPM_SET_FOCUS_PID, LPM_FOCUS_HELPER_READY) are
+ * sent by intel_lpmd_focus_helper, which runs unprivileged inside the
+ * user's desktop session. Instead of requiring root, authorize them via
+ * polkit: by default only callers in an active, local session are
+ * allowed (see org.freedesktop.intel_lpmd.policy). Root is always
+ * authorized by polkit. The check is asynchronous so the main loop is
+ * never blocked, and these methods are not subject to the privileged
+ * call cooldown since focus changes legitimately arrive in bursts.
+ */
+#define LPMD_POLKIT_ACTION_SET_FOCUS "org.freedesktop.intel_lpmd.set-focus"
+
+static PolkitAuthority *g_polkit_authority;
+
+typedef struct {
+	GDBusConnection       *connection;
+	gchar                 *sender;
+	gchar                 *method_name;
+	GVariant              *parameters;
+	GDBusMethodInvocation *invocation;
+} FocusAuthRequest;
+
+static void
+focus_auth_request_free(FocusAuthRequest *req)
+{
+	g_clear_object(&req->connection);
+	g_free(req->sender);
+	g_free(req->method_name);
+	g_clear_pointer(&req->parameters, g_variant_unref);
+	/* invocation reference is consumed by the return_* call */
+	g_free(req);
+}
+
+static gboolean
+lpmd_dbus_requires_polkit(const gchar *method_name)
+{
+	return g_strcmp0(method_name, "LPM_SET_FOCUS_PID") == 0 ||
+	       g_strcmp0(method_name, "LPM_FOCUS_HELPER_READY") == 0;
+}
+
+static void
+lpmd_dbus_handle_focus_method(GDBusConnection       *connection,
+			      const gchar           *sender,
+			      const gchar           *method_name,
+			      GVariant              *parameters,
+			      GDBusMethodInvocation *invocation)
+{
+	if (g_strcmp0(method_name, "LPM_SET_FOCUS_PID") == 0) {
+		gint pid = 0;
+		gint result;
+
+		g_variant_get(parameters, "(i)", &pid);
+		result = lpmd_process_cpuset_set_focus_pid((pid_t)pid);
+		g_dbus_method_invocation_return_value(invocation,
+						      g_variant_new("(i)", result));
+		return;
+	}
+
+	if (g_strcmp0(method_name, "LPM_FOCUS_HELPER_READY") == 0) {
+		gint present = 0;
+		gint result;
+
+		g_variant_get(parameters, "(i)", &present);
+		result = lpmd_process_cpuset_set_focus_helper_present(present);
+		/* On success, start (or stop) tracking the helper's unique
+		 * bus name so we can auto-revert if it dies. */
+		if (result == 0) {
+			if (present)
+				focus_helper_track(connection, sender);
+			else
+				focus_helper_untrack();
+		}
+		g_dbus_method_invocation_return_value(invocation,
+						      g_variant_new("(i)", result));
+		return;
+	}
+
+	g_dbus_method_invocation_return_dbus_error(invocation,
+						  "org.freedesktop.DBus.Error.UnknownMethod",
+						  "no such focus method");
+}
+
+static void
+focus_auth_ready(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+	FocusAuthRequest *req = user_data;
+	PolkitAuthorizationResult *result;
+	GError *error = NULL;
+
+	result = polkit_authority_check_authorization_finish(POLKIT_AUTHORITY(source),
+							     res, &error);
+	if (!result) {
+		lpmd_log_info("polkit check for %s from %s failed: %s\n",
+			      req->method_name, req->sender,
+			      error ? error->message : "unknown error");
+		g_dbus_method_invocation_return_dbus_error(req->invocation,
+							  "org.freedesktop.DBus.Error.AccessDenied",
+							  "access denied: polkit authorization check failed");
+		g_clear_error(&error);
+	} else if (!polkit_authorization_result_get_is_authorized(result)) {
+		lpmd_log_debug("polkit denied %s from %s\n",
+			       req->method_name, req->sender);
+		g_dbus_method_invocation_return_dbus_error(req->invocation,
+							  "org.freedesktop.DBus.Error.AccessDenied",
+							  "access denied: not authorized for "
+							  LPMD_POLKIT_ACTION_SET_FOCUS
+							  " (caller must be in an active local session)");
+	} else {
+		lpmd_dbus_handle_focus_method(req->connection, req->sender,
+					      req->method_name, req->parameters,
+					      req->invocation);
+	}
+
+	g_clear_object(&result);
+	focus_auth_request_free(req);
+}
+
+static void
+lpmd_dbus_authorize_focus_method(GDBusConnection       *connection,
+				 const gchar           *sender,
+				 const gchar           *method_name,
+				 GVariant              *parameters,
+				 GDBusMethodInvocation *invocation)
+{
+	FocusAuthRequest *req;
+	PolkitSubject *subject;
+	GError *error = NULL;
+
+	if (!connection || !sender || !*sender) {
+		g_dbus_method_invocation_return_dbus_error(invocation,
+							  "org.freedesktop.DBus.Error.AccessDenied",
+							  "access denied: invalid sender");
+		return;
+	}
+
+	if (!g_polkit_authority) {
+		g_polkit_authority = polkit_authority_get_sync(NULL, &error);
+		if (!g_polkit_authority) {
+			lpmd_log_info("cannot connect to polkit: %s\n",
+				      error ? error->message : "unknown error");
+			g_clear_error(&error);
+			g_dbus_method_invocation_return_dbus_error(invocation,
+								  "org.freedesktop.DBus.Error.AccessDenied",
+								  "access denied: polkit unavailable");
+			return;
+		}
+	}
+
+	req = g_new0(FocusAuthRequest, 1);
+	req->connection = g_object_ref(connection);
+	req->sender = g_strdup(sender);
+	req->method_name = g_strdup(method_name);
+	req->parameters = g_variant_ref(parameters);
+	req->invocation = invocation;
+
+	subject = polkit_system_bus_name_new(sender);
+	polkit_authority_check_authorization(g_polkit_authority, subject,
+					     LPMD_POLKIT_ACTION_SET_FOCUS,
+					     NULL,
+					     POLKIT_CHECK_AUTHORIZATION_FLAGS_NONE,
+					     NULL,
+					     focus_auth_ready, req);
+	g_object_unref(subject);
+}
+
 // Dbus object initialization
 static void pref_object_init(PrefObject *obj)
 {
@@ -322,6 +486,12 @@ lpmd_dbus_handle_method_call(GDBusConnection       *connection,
 
 	if (!lpmd_dbus_enforce_privilege_policy(connection, sender, invocation, method_name))
 		return;
+
+	if (lpmd_dbus_requires_polkit(method_name)) {
+		lpmd_dbus_authorize_focus_method(connection, sender, method_name,
+						 parameters, invocation);
+		return;
+	}
 
 	if (g_strcmp0(method_name, "Terminate") == 0) {
 		g_dbus_method_invocation_return_value(invocation, NULL);
@@ -430,36 +600,6 @@ lpmd_dbus_handle_method_call(GDBusConnection       *connection,
 		rc = lpmd_process_cpuset_classify(pname, result, sizeof(result));
 		g_dbus_method_invocation_return_value(
 			invocation, g_variant_new("(si)", result, rc));
-		return;
-	}
-
-	if (g_strcmp0(method_name, "LPM_SET_FOCUS_PID") == 0) {
-		gint pid = 0;
-		gint result;
-
-		g_variant_get(parameters, "(i)", &pid);
-		result = lpmd_process_cpuset_set_focus_pid((pid_t)pid);
-		g_dbus_method_invocation_return_value(invocation,
-						      g_variant_new("(i)", result));
-		return;
-	}
-
-	if (g_strcmp0(method_name, "LPM_FOCUS_HELPER_READY") == 0) {
-		gint present = 0;
-		gint result;
-
-		g_variant_get(parameters, "(i)", &present);
-		result = lpmd_process_cpuset_set_focus_helper_present(present);
-		/* On success, start (or stop) tracking the helper's unique
-		 * bus name so we can auto-revert if it dies. */
-		if (result == 0) {
-			if (present)
-				focus_helper_track(connection, sender);
-			else
-				focus_helper_untrack();
-		}
-		g_dbus_method_invocation_return_value(invocation,
-						      g_variant_new("(i)", result));
 		return;
 	}
 
